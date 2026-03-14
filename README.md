@@ -9,6 +9,8 @@ In traditional blockchain transactions, amounts and recipients are completely pu
 
 **PrivaRoll** solves this by combining the speed and scale of **Base EVM** with **Stealth Addresses**. We enable companies to disburse payroll on-chain without ever linking a specific salary to a specific employee's main identity.
 
+The canonical payroll execution path now lives in the Next.js app routes and uses **BitGo `sendMany` on Base Sepolia**. The Express payroll route remains in the repo only as legacy/reference code.
+
 ---
 
 ## 🏆 Hackathon Tracks & Bounties Addressed
@@ -17,6 +19,7 @@ We purposely built PrivaRoll's architecture to push the boundaries of Web3 priva
 
 * **🛡️ Privacy (Private Transaction Rails):** By implementing stealth address architecture (ERC-5564 concepts) on Base, we break the link between the sender (Company) and the receiver (Employee identity). The public sees ETH moving, but cannot map salaries to individuals.
 * **🌐 ENS Integration (Creative Application):** We integrated ENS so employees can register their Stealth Meta-Addresses to their public `.eth` names. HR simply enters `alice.eth`, and the protocol derives the one-time stealth address for that specific pay period automatically.
+* **🏦 BitGo Privacy App:** Payroll batches execute through BitGo `sendMany`, preserving enterprise custody and policy controls while the recipients remain unlinkable.
 * **🌟 BEST Project:** A massive TradFi/Web3 friction point solved with a beautiful, production-ready demo on Base L2.
 
 ---
@@ -28,14 +31,16 @@ PrivaRoll operates using an Off-Chain Calculation / On-Chain Obfuscation model:
 1. **ENS Registry:** Employees publish their Stealth Meta-Keys to their ENS text records.
 2. **Payroll Computation:** HR calculates the net pay (base + bonus - deductions) in their local, secure dashboard.
 3. **Stealth Derivation:** For a payroll run, PrivaRoll's backend reads the ENS Meta-Keys and generates a unique, single-use Base EVM address for every employee.
-4. **Batch Execution:** HR submits the batch payroll request. The system broadcasts ETH transfers to the generated stealth addresses on the Base network.
-5. **Private Retrieval:** The employee's local client scans the Base network, detects the stealth payment using their private viewing key, and grants them access to their funds.
+4. **Batch Execution:** HR submits the batch payroll request. The Next.js server route uses BitGo `sendMany` to broadcast one batch to the generated stealth addresses on Base Sepolia.
+5. **Scan Data Publication:** The app publishes the ephemeral keys and stealth addresses to `StealthKeyRegistry` so employees can discover payment metadata.
+6. **Private Retrieval:** The employee's local client scans the Base network, detects the stealth payment using their private viewing key, and grants them access to their funds.
 
 ---
 
 ## 🛠️ Tech Stack
 
 * **Blockchain:** Base EVM (L2) — [docs.base.org](https://docs.base.org/get-started/base)
+* **Custody / Execution:** BitGo JS SDK (`sendMany`) on Base Sepolia
 * **Privacy Layer:** Stealth Address Cryptography (Diffie-Hellman key exchange, ERC-5564)
 * **Frontend Identity:** ENS (wagmi, viem)
 * **Web App:** Next.js 14 (App Router), Tailwind CSS
@@ -69,7 +74,7 @@ PrivaRoll/
 │   │   │   └── stealth.ts          # Stealth address cryptography (ECDH)
 │   │   └── routes/
 │   │       ├── health.ts           # Health check endpoint
-│   │       ├── payroll.ts          # POST /api/payroll/run
+│   │       ├── payroll.ts          # Legacy/non-canonical payroll derivation route
 │   │       └── stealth.ts          # Stealth key generation & scanning endpoints
 │   ├── package.json
 │   └── tsconfig.json
@@ -77,6 +82,8 @@ PrivaRoll/
 └── frontend/               # Frontend (Next.js 14 + Tailwind CSS)
     ├── src/
     │   ├── app/
+    │   │   ├── api/payroll/run/     # Canonical BitGo payroll execution route
+    │   │   ├── api/payroll/publish-registry/ # Retry registry publication route
     │   │   ├── globals.css          # Tailwind global styles
     │   │   ├── layout.tsx           # Root layout with providers
     │   │   ├── page.tsx             # Home page (dashboard selector)
@@ -91,6 +98,8 @@ PrivaRoll/
     │   │   └── EmployeeInput.tsx    # ENS-integrated employee lookup
     │   └── lib/
     │       └── stealth.ts           # Client-side stealth crypto library
+    │   └── server/
+    │       └── payroll.ts           # BitGo + registry publishing helpers
     ├── next.config.js
     ├── tailwind.config.ts
     ├── postcss.config.js
@@ -118,8 +127,14 @@ cd PrivaRoll
 cp .env.example .env
 
 # Edit .env and fill in your values:
-#   - DEPLOYER_PRIVATE_KEY (your testnet wallet)
-#   - PAYROLL_PRIVATE_KEY (HR payroll signing wallet)
+#   - BITGO_ACCESS_TOKEN
+#   - BITGO_WALLET_ID
+#   - BITGO_ENV=test
+#   - BITGO_COIN=tbaseeth
+#   - REGISTRY_PUBLISHER_PRIVATE_KEY
+#   - STEALTH_REGISTRY_ADDRESS
+#   - NEXT_PUBLIC_STEALTH_REGISTRY_ADDRESS
+#   - BASE_SEPOLIA_RPC_URL
 ```
 
 ### 2. Smart Contracts (Base Sepolia Deploy)
@@ -142,7 +157,7 @@ npx hardhat run scripts/deploy.ts --network base_sepolia
 #   NEXT_PUBLIC_STEALTH_REGISTRY_ADDRESS=0x...
 ```
 
-### 3. Backend Server
+### 3. Backend Server (Optional / Legacy)
 
 ```bash
 cd ../backend
@@ -153,6 +168,9 @@ npm run dev
 
 # Server runs on http://localhost:4000
 # Health check: GET http://localhost:4000/api/health
+#
+# Note: The BitGo payroll flow is implemented in the Next.js app routes.
+# The Express payroll route is kept only as reference/non-canonical logic.
 ```
 
 ### 4. Frontend (Next.js)
@@ -165,6 +183,18 @@ npm install
 npm run dev
 
 # App runs on http://localhost:3000
+```
+
+The frontend server route expects these runtime variables:
+
+```bash
+BITGO_ACCESS_TOKEN=...
+BITGO_WALLET_ID=...
+BITGO_ENV=test
+BITGO_COIN=tbaseeth
+REGISTRY_PUBLISHER_PRIVATE_KEY=...
+STEALTH_REGISTRY_ADDRESS=0x...
+BASE_SEPOLIA_RPC_URL=https://sepolia.base.org
 ```
 
 ---
@@ -182,12 +212,23 @@ npm run dev
 
 ## 📡 API Endpoints
 
-### Backend (Express — port 4000)
+### Canonical Next.js Routes
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/api/payroll/run` | Execute a BitGo `sendMany` payroll batch to stealth addresses |
+| POST | `/api/payroll/publish-registry` | Retry publishing scan metadata to `StealthKeyRegistry` |
+| POST | `/api/stealth/generate-meta-keys` | Generate new stealth meta-keys |
+| POST | `/api/stealth/derive-address` | Derive a one-time stealth address |
+| POST | `/api/stealth/scan` | Scan for payments matching your key |
+| POST | `/api/stealth/sweep` | Sweep ETH from a derived stealth wallet |
+
+### Express Backend (Reference Only)
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/api/health` | Health check |
-| POST | `/api/payroll/run` | Execute batch payroll to stealth addresses |
+| POST | `/api/payroll/run` | Legacy/non-canonical derivation-only route |
 | POST | `/api/stealth/generate-meta-keys` | Generate new stealth meta-keys |
 | POST | `/api/stealth/derive-address` | Derive a one-time stealth address |
 | POST | `/api/stealth/scan` | Scan for payments matching your key |
@@ -197,6 +238,7 @@ npm run dev
 ## 🔒 Security Notes
 
 - **Never commit `.env` files** — they contain private keys and API tokens
+- **BitGo execution no longer uses `PAYROLL_PRIVATE_KEY`** — payroll sends are delegated to BitGo; only the registry publisher key signs on-chain metadata publication
 - **Stealth private keys** are generated and stored locally by employees
 - **24-hour timelock** on compliance data exports prevents unauthorized access
 - All stealth address math uses **@noble/secp256k1** (audited, zero-dependency)
